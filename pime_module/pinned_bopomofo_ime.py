@@ -12,16 +12,19 @@ from keycodes import *
 from textService import TextService
 
 from . import pinned_libchewing
+from .bopomofo_core.autocorrect import Autocorrector
 from .bopomofo_core.feedback_store import FeedbackStore
 from .bopomofo_core.keymap import symbol_for_event
 from .bopomofo_core.libchewing_provider import LibChewingProvider
 from .bopomofo_core.phrase_store import MAX_PHRASE_LENGTH, PhraseStore
+from .bopomofo_core.phonetic_corrector import PhoneticCorrector
 from .bopomofo_core.pinned_store import PinnedStore
 from .bopomofo_core.session import CandidateSession
-from .bopomofo_core.state import Event, EventKind
+from .bopomofo_core.state import INITIALS, MEDIALS, RIMES, TONES, Event, EventKind
 
 
 SHIFT_PUNCTUATION = {
+    0x20: "ˉ",  # Shift+Space: standalone first-tone mark
     0x31: "！",
     0x32: "＠",
     0x33: "＃",
@@ -38,16 +41,25 @@ SHIFT_PUNCTUATION = {
     0xBD: "——",  # Shift+-
     0xBE: "。",  # Shift+.
     0xBF: "？",  # Shift+/
+    0xC0: "～",  # Shift+`
     0xDB: "『",  # Shift+[
+    0xDC: "｜",  # Shift+\
     0xDD: "』",  # Shift+]
 }
 VK_OEM_QUOTE = 0xDE
-COMPACT_CANDIDATE_COUNT = 5
+CANDIDATE_PAGE_SIZE = 10
 MAX_PHRASE_CHOICES = 12
+CANDIDATES_PER_ROW = 2
+CANDIDATE_SELECTION_LABELS = "1234567890"
 NUMPAD_TEXT = {
     **{key_code: str(key_code - 0x60) for key_code in range(0x60, 0x6A)},
+    0x6A: "*",  # VK_MULTIPLY
+    0x6B: "+",  # VK_ADD
+    0x6D: "-",  # VK_SUBTRACT
     0x6E: ".",  # VK_DECIMAL
+    0x6F: "/",  # VK_DIVIDE
 }
+BOPOMOFO_TEXT = INITIALS | MEDIALS | RIMES | TONES
 
 
 @dataclass
@@ -86,6 +98,8 @@ class PinnedBopomofoTextService(TextService):
         self.session = CandidateSession(provider, PinnedStore(pin_path))
         self.phrase_store = PhraseStore(phrase_path)
         self.feedback_store = FeedbackStore(feedback_path)
+        self.autocorrector = Autocorrector()
+        self.phonetic_corrector = PhoneticCorrector(MAX_PHRASE_LENGTH)
         self.quote_open = False
         self.english_mode = False
         self.last_key_event = None
@@ -100,7 +114,7 @@ class PinnedBopomofoTextService(TextService):
         self.focus_index: int | None = None
         self.replacement_index: int | None = None
         self.reading_open = False
-        self.candidate_expanded = False
+        self.candidate_page = 0
         self.candidate_choices: list[CandidateChoice] = []
 
     @property
@@ -110,12 +124,21 @@ class PinnedBopomofoTextService(TextService):
 
     def onActivate(self):
         super().onActivate()
-        self._restore_chinese_keyboard()
-        self.setSelKeys("12345")
+        # Reset our field-local Shift toggle, but respect the keyboard-open
+        # state supplied by TSF. Games and secure/custom controls may
+        # deliberately close their input context; forcing it open here can
+        # create an open/close feedback loop with the application.
+        self._reset_internal_chinese_mode()
+        # Each page exposes exactly ten numeric selection keys. The native UI
+        # fills its two columns from top to bottom: 1-5 on the left and 6-0 on
+        # the right. Keeping the native list and label string the same length
+        # prevents PIME from
+        # reading past the labels and painting garbage characters.
+        self.setSelKeys(CANDIDATE_SELECTION_LABELS)
         self.customizeUI(
             candFontName="Microsoft JhengHei UI",
-            candFontSize=18,
-            candPerRow=1,
+            candFontSize=16,
+            candPerRow=CANDIDATES_PER_ROW,
             candUseCursor=True,
         )
 
@@ -128,14 +151,16 @@ class PinnedBopomofoTextService(TextService):
 
     def onKeyboardStatusChanged(self, opened):
         self.keyboardOpen = opened
-        if not opened:
-            self._restore_chinese_keyboard()
+        self.pending_shift_toggle = False
+        self.last_key_down_time = 0.0
+        if opened:
+            self.english_mode = False
 
-    def _restore_chinese_keyboard(self) -> None:
-        """Make this profile start open and in its internal Chinese mode."""
+    def _reset_internal_chinese_mode(self) -> None:
+        """Reset the field-local mode without overriding the host app."""
         self.english_mode = False
-        self.keyboardOpen = True
-        self.setKeyboardOpen(True)
+        self.pending_shift_toggle = False
+        self.last_key_down_time = 0.0
 
     def filterKeyDown(self, keyEvent):
         self.last_key_event = keyEvent
@@ -157,10 +182,15 @@ class PinnedBopomofoTextService(TextService):
             return True
         if keyEvent.keyCode == VK_SPACE:
             return self.isComposing()
+        if self.showCandidates and keyEvent.keyCode in (
+            VK_UP,
+            VK_DOWN,
+            VK_LEFT,
+            VK_RIGHT,
+        ):
+            return True
         if keyEvent.keyCode == VK_DOWN:
             return self._has_candidate_target()
-        if keyEvent.keyCode == VK_UP:
-            return self.showCandidates
         if keyEvent.keyCode in (VK_LEFT, VK_RIGHT):
             return bool(self.segments) and not self.session.preedit
         if keyEvent.keyCode in (VK_RETURN, VK_BACK, VK_ESCAPE):
@@ -202,11 +232,15 @@ class PinnedBopomofoTextService(TextService):
         if keyEvent.keyCode == VK_DOWN and not self.showCandidates:
             if not self._has_candidate_target():
                 return False
+            # The menu must never reveal a better default that the editable
+            # composition has not already adopted. Synchronize through the
+            # same phrase ranking source before presenting alternatives.
+            self._apply_phrase_ranking()
             self.candidate_choices = self._build_candidate_choices()
             candidates, selected = self._candidate_target()
             if not candidates:
                 return False
-            self.candidate_expanded = False
+            self.candidate_page = 0
             visible = self._visible_candidates(candidates)
             self.setCandidateList(visible)
             self.setCandidateCursor(min(selected, len(visible) - 1))
@@ -214,26 +248,13 @@ class PinnedBopomofoTextService(TextService):
             self._render_buffer(keep_candidates=True)
             return True
 
-        if self.showCandidates and keyEvent.keyCode in (VK_UP, VK_DOWN):
-            candidates, _ = self._candidate_target()
-            if candidates:
-                visible = self._visible_candidates(candidates)
-                if (
-                    keyEvent.keyCode == VK_DOWN
-                    and not self.candidate_expanded
-                    and len(candidates) > len(visible)
-                    and self.candidateCursor == len(visible) - 1
-                ):
-                    self.candidate_expanded = True
-                    visible = self._visible_candidates(candidates)
-                    self.setCandidateList(visible)
-                    self.setCandidateCursor(COMPACT_CANDIDATE_COUNT)
-                else:
-                    delta = -1 if keyEvent.keyCode == VK_UP else 1
-                    self.setCandidateCursor(
-                        (self.candidateCursor + delta) % len(visible)
-                    )
-                self._render_buffer(keep_candidates=True)
+        if self.showCandidates and keyEvent.keyCode in (
+            VK_UP,
+            VK_DOWN,
+            VK_LEFT,
+            VK_RIGHT,
+        ):
+            self._navigate_candidate_menu(keyEvent.keyCode)
             return True
 
         if self.showCandidates and keyEvent.keyCode == VK_RETURN:
@@ -257,9 +278,32 @@ class PinnedBopomofoTextService(TextService):
                 return False
             if self.session.preedit:
                 if self.reading_open and self.session.candidates:
+                    if self._is_literal_bopomofo(self.session.candidates[0]):
+                        self._emit_or_buffer_literal(self.session.candidates[0])
+                        return True
                     self._accept_active_candidate(0)
                     return True
+                # Space supplies the implicit first tone. Do not decide from
+                # the symbol's slot alone: several symbols classed as initials
+                # are also complete Mandarin syllables (ㄙ→司/思, ㄓ→之/知,
+                # ㄔ→吃, ㄕ→師, ㄗ→資, ...). The dictionary is the source of
+                # truth; only a reading with no Chinese candidate falls back
+                # to literal Zhuyin.
+                literal = self.session.preedit
                 event = self.session.input_symbol("ˉ")
+                if event.kind is EventKind.BELL and self.session.preedit:
+                    # This exact first-tone reading has no Chinese syllable,
+                    # but Microsoft Bopomofo still lets users output the raw
+                    # Zhuyin symbol through the candidate window.
+                    literal = self.session.preedit
+                    self.session.candidates = [literal]
+                    self.reading_open = True
+                    self.candidate_page = 0
+                    self.setCandidateList([literal])
+                    self.setCandidateCursor(0)
+                    self.setShowCandidates(True)
+                    self._render_buffer(keep_candidates=True)
+                    return True
                 self._handle_session_event(event)
                 return True
             self._commit_buffer(" ")
@@ -316,6 +360,9 @@ class PinnedBopomofoTextService(TextService):
 
         symbol = symbol_for_event(keyEvent.keyCode, keyEvent.charCode)
         if symbol is not None:
+            if symbol in TONES and not self.session.preedit:
+                self._emit_or_buffer_literal(symbol)
+                return True
             # Ordinary typing continues at the end unless Backspace left an
             # explicit insertion gap inside the composition.
             if not self.session.preedit and self.replacement_index is None:
@@ -372,17 +419,22 @@ class PinnedBopomofoTextService(TextService):
         self._clear_all()
         if forced:
             # TSF uses forced termination when focus moves to another edit
-            # context. Do not carry a field-local English toggle across it.
-            self._restore_chinese_keyboard()
+            # context. Reset our local toggle, but never fight an application
+            # that intentionally disabled its IME context.
+            self._reset_internal_chinese_mode()
 
     def _candidate_number(self, keyEvent) -> int | None:
         # The right-hand numeric keypad is text input, never a candidate key.
         if keyEvent.keyCode in NUMPAD_TEXT:
             return None
-        if 0x31 <= keyEvent.keyCode <= 0x35:
+        if 0x31 <= keyEvent.keyCode <= 0x39:
             return keyEvent.keyCode - 0x31
-        if ord("1") <= keyEvent.charCode <= ord("5"):
+        if keyEvent.keyCode == 0x30:
+            return 9
+        if ord("1") <= keyEvent.charCode <= ord("9"):
             return keyEvent.charCode - ord("1")
+        if keyEvent.charCode == ord("0"):
+            return 9
         return None
 
     @staticmethod
@@ -424,6 +476,49 @@ class PinnedBopomofoTextService(TextService):
     def _emit_punctuation(self, punctuation: str) -> None:
         """Replace an unfinished reading with the requested punctuation."""
         self._emit_direct_text(punctuation)
+
+    def _emit_or_buffer_literal(self, text: str) -> None:
+        """Keep literal Bopomofo inside an existing editable composition."""
+        if self.segments:
+            self._buffer_literal_text(text)
+        else:
+            self._emit_direct_text(text)
+
+    def _buffer_literal_text(
+        self, text: str, start: int | None = None, end: int | None = None
+    ) -> None:
+        """Insert protected literal symbols without committing other text.
+
+        One buffer segment is kept per Unicode symbol so readings, protection
+        masks, and rendered text remain aligned even for a spelling such as
+        ㄢˊ. Literal segments are locked because phrase ranking must never
+        silently turn a deliberately selected phonetic spelling into Hanzi.
+        """
+        if not text:
+            return
+        if start is None:
+            if self.replacement_index is not None:
+                start = self.replacement_index
+            elif self.focus_index is not None:
+                start = self.focus_index + 1
+            else:
+                start = len(self.segments)
+        if end is None:
+            end = start
+        literal_segments = [
+            BufferedSyllable(
+                reading=character,
+                candidates=[character],
+                locked=True,
+            )
+            for character in text
+        ]
+        self.segments[start:end] = literal_segments
+        self.session.clear()
+        self.replacement_index = None
+        self.reading_open = False
+        self.focus_index = start + len(literal_segments) - 1
+        self._render_buffer()
 
     def _emit_direct_text(self, text: str) -> None:
         """Insert non-Bopomofo text at the active caret and finish composition."""
@@ -503,6 +598,75 @@ class PinnedBopomofoTextService(TextService):
                 spans.append((target, target + width))
         return spans
 
+    def _ranked_phrase_options(self, start: int, end: int) -> list[str]:
+        """Return one shared ranking for automatic text and candidate UI.
+
+        Personal phrases win equal spans. For the whole buffer, conservative
+        reading-aware and exact typo corrections are then promoted ahead of
+        their uncorrected source sentences. Taiwan/frequency-backed phrases
+        follow, then the conversion engine. Unverified engine guesses are
+        allowed only for the whole buffer, where they represent the engine's
+        sentence-level default; intermediate guesses must be known words.
+        """
+        if start < 0 or end > len(self.segments) or end - start < 2:
+            return []
+        readings = [segment.reading for segment in self.segments[start:end]]
+        personal = self.phrase_store.exact(readings)
+        frequent = self.session.validated_frequent_phrase_candidates(
+            readings,
+            [segment.candidates for segment in self.segments[start:end]],
+        )
+        whole_buffer = start == 0 and end == len(self.segments)
+        engine = [
+            phrase
+            for phrase in self.session.phrase_candidates(readings)
+            if whole_buffer or self.session.is_frequent_phrase(phrase)
+        ]
+        corrected: list[str] = []
+        current_text = "".join(
+            segment.text for segment in self.segments[start:end]
+        )
+        if whole_buffer:
+            protected = [segment.locked for segment in self.segments[start:end]]
+            # Re-decode both the visible text and the exact-reading sources.
+            # On the next render the visible text may already be corrected;
+            # retaining the engine sources here makes the corrected sentence
+            # reproducible as candidate zero instead of a one-frame mutation.
+            for source in dict.fromkeys([current_text] + frequent + engine):
+                if len(source) != end - start:
+                    continue
+                suggestion, phonetic_changes = self.phonetic_corrector.correct(
+                    readings,
+                    source,
+                    protected,
+                    self.session.candidates_for_reading,
+                    self.session.frequent_phrase_candidates,
+                    known_phrase_lookup=(
+                        self.session.dictionary_phrase_candidates
+                    ),
+                    replacement_phrase_lookup=self.session.phrase_candidates,
+                )
+                suggestion, typo_changes = self.autocorrector.correct(
+                    suggestion, protected
+                )
+                if (
+                    suggestion != source
+                    and (phonetic_changes or typo_changes)
+                    and suggestion not in corrected
+                ):
+                    corrected.append(suggestion)
+        return [
+            phrase
+            for phrase in dict.fromkeys(
+                ([personal] if personal else [])
+                + corrected
+                + frequent
+                + engine
+                + ([current_text] if corrected else [])
+            )
+            if len(phrase) == end - start
+        ]
+
     def _build_candidate_choices(self) -> list[CandidateChoice]:
         target = self._candidate_segment_index()
         if target is None:
@@ -511,14 +675,22 @@ class PinnedBopomofoTextService(TextService):
         phrase_choices: list[CandidateChoice] = []
         displayed: set[str] = set()
         for start, end in self._candidate_phrase_spans(target):
-            readings = [segment.reading for segment in self.segments[start:end]]
-            personal = self.phrase_store.exact(readings)
-            frequent = self.session.frequent_phrase_candidates(
-                [segment.candidates for segment in self.segments[start:end]]
+            current_text = "".join(
+                segment.text for segment in self.segments[start:end]
             )
-            engine = self.session.phrase_candidates(readings)
-            for phrase in ([personal] if personal else []) + frequent + engine:
-                if len(phrase) != end - start or phrase in displayed:
+            for phrase in self._ranked_phrase_options(start, end):
+                # Keep exactly one whole-buffer choice even when automatic
+                # ranking has already adopted it.  This preserves sentence
+                # selection/confirmation in the candidate editor.  Shorter
+                # no-op spans are still noise: without this distinction a
+                # long composition fills the menu with the sentence, minus
+                # one character, minus two characters, and so on.
+                whole_buffer = start == 0 and end == len(self.segments)
+                if (
+                    len(phrase) != end - start
+                    or (phrase == current_text and not whole_buffer)
+                    or phrase in displayed
+                ):
                     continue
                 phrase_choices.append(CandidateChoice(phrase, start, end))
                 displayed.add(phrase)
@@ -537,31 +709,111 @@ class PinnedBopomofoTextService(TextService):
             if len(single_choices) >= self.session.max_candidates:
                 break
 
-        # Keep both editing styles visible on the first five rows: up to three
-        # word choices followed by enough single-character choices to fill the
-        # compact menu. Expanded navigation exposes the remaining candidates.
-        front_phrases = phrase_choices[:3]
-        front_single_count = COMPACT_CANDIDATE_COUNT - len(front_phrases)
-        choices = (
-            front_phrases
-            + single_choices[:front_single_count]
-            + phrase_choices[len(front_phrases) :]
-            + single_choices[front_single_count:]
+        # At the end, sentence/word candidates remain first for whole-sentence
+        # confirmation. After the caret is moved into the composition, the
+        # user is explicitly editing the character to its right: put that
+        # character's candidates first so pressing 1 cannot accidentally lock
+        # the entire remaining sentence. Keep three phrase choices on page one
+        # so word-level editing remains one key away.
+        editing_inside = (
+            self.focus_index is not None
+            and self.focus_index < len(self.segments) - 1
         )
+        if editing_inside:
+            front_phrase_count = min(3, len(phrase_choices))
+            front_single_count = CANDIDATE_PAGE_SIZE - front_phrase_count
+            choices = (
+                single_choices[:front_single_count]
+                + phrase_choices[:front_phrase_count]
+                + single_choices[front_single_count:]
+                + phrase_choices[front_phrase_count:]
+            )
+        else:
+            front_phrases = phrase_choices[:3]
+            front_single_count = CANDIDATE_PAGE_SIZE - len(front_phrases)
+            choices = (
+                front_phrases
+                + single_choices[:front_single_count]
+                + phrase_choices[len(front_phrases) :]
+                + single_choices[front_single_count:]
+            )
+        # A literal Zhuyin spelling must never disappear onto page two while
+        # editing an uncommitted sentence. Keep it within the first four
+        # positions without displacing the highest-ranked Chinese choice.
+        literal_index = next(
+            (
+                index
+                for index, choice in enumerate(choices)
+                if choice.width == 1 and self._is_literal_bopomofo(choice.text)
+            ),
+            None,
+        )
+        if literal_index is not None and literal_index > 3:
+            literal_choice = choices.pop(literal_index)
+            choices.insert(3, literal_choice)
         return choices[: self.session.max_candidates]
 
     def _visible_candidates(self, candidates: list[str]) -> list[str]:
-        if self.candidate_expanded:
-            return candidates
-        return candidates[:COMPACT_CANDIDATE_COUNT]
+        start = self.candidate_page * CANDIDATE_PAGE_SIZE
+        return candidates[start : start + CANDIDATE_PAGE_SIZE]
+
+    def _absolute_candidate_index(self, page_index: int) -> int:
+        return self.candidate_page * CANDIDATE_PAGE_SIZE + page_index
+
+    @staticmethod
+    def _is_literal_bopomofo(text: str) -> bool:
+        return bool(text) and all(character in BOPOMOFO_TEXT for character in text)
+
+    def _navigate_candidate_menu(self, key_code: int) -> None:
+        """Navigate a ten-item, two-column page without letter labels."""
+        candidates, _ = self._candidate_target()
+        if not candidates:
+            return
+        visible = self._visible_candidates(candidates)
+        cursor = min(self.candidateCursor, len(visible) - 1)
+
+        last_page = max(0, (len(candidates) - 1) // CANDIDATE_PAGE_SIZE)
+        target = cursor
+        if key_code == VK_RIGHT and self.candidate_page < last_page:
+            self.candidate_page += 1
+            visible = self._visible_candidates(candidates)
+            target = 0
+            self.setCandidateList(visible)
+        elif key_code == VK_LEFT and self.candidate_page > 0:
+            self.candidate_page -= 1
+            visible = self._visible_candidates(candidates)
+            target = min(cursor, len(visible) - 1)
+            self.setCandidateList(visible)
+        elif key_code == VK_DOWN:
+            if cursor + 1 < len(visible):
+                target = cursor + 1
+            elif self.candidate_page < last_page:
+                self.candidate_page += 1
+                visible = self._visible_candidates(candidates)
+                target = 0
+                self.setCandidateList(visible)
+        elif key_code == VK_UP:
+            if cursor > 0:
+                target = cursor - 1
+            elif self.candidate_page > 0:
+                self.candidate_page -= 1
+                visible = self._visible_candidates(candidates)
+                target = len(visible) - 1
+                self.setCandidateList(visible)
+        self.setCandidateCursor(max(0, min(len(visible) - 1, target)))
+        self._render_buffer(keep_candidates=True)
 
     def _choose_highlighted_candidate(self, index: int) -> None:
         candidates, _ = self._candidate_target()
+        index = self._absolute_candidate_index(index)
         if index < 0 or index >= len(candidates):
             self._bell("沒有這個候選字")
             return
         if self.reading_open and self.session.candidates:
             selected = candidates[index]
+            if self._is_literal_bopomofo(selected):
+                self._emit_or_buffer_literal(selected)
+                return
             self.feedback_store.record(
                 [self.session.preedit], candidates[0], selected
             )
@@ -576,6 +828,17 @@ class PinnedBopomofoTextService(TextService):
         self._render_buffer()
 
     def _apply_candidate_choice(self, choice: CandidateChoice) -> None:
+        if self._is_literal_bopomofo(choice.text):
+            if choice.start == 0 and choice.end == len(self.segments):
+                # Preserve the established standalone behavior: choosing raw
+                # Zhuyin with no surrounding editable text commits it at once.
+                self.setCommitString(choice.text)
+                self._clear_all()
+                self.setCompositionString("")
+                self.setCompositionCursor(0)
+            else:
+                self._buffer_literal_text(choice.text, choice.start, choice.end)
+            return
         readings = [
             segment.reading for segment in self.segments[choice.start : choice.end]
         ]
@@ -601,7 +864,7 @@ class PinnedBopomofoTextService(TextService):
 
     def _pin_highlighted_candidate(self) -> None:
         candidates, _ = self._candidate_target()
-        index = self.candidateCursor
+        index = self._absolute_candidate_index(self.candidateCursor)
         if index < 0 or index >= len(candidates):
             self._bell("沒有可固定的候選字")
             return
@@ -623,12 +886,28 @@ class PinnedBopomofoTextService(TextService):
                 for offset, candidate in enumerate(self.candidate_choices)
                 if offset != index
             ]
+        self.candidate_page = 0
         self.setCandidateCursor(0)
         self._render_buffer(keep_candidates=True)
         self.showMessage("已固定為這組注音的第一候選", 2)
 
     def _handle_session_event(self, event: Event) -> None:
         if event.kind is EventKind.UPDATED and self.session.candidates:
+            # libchewing can append extremely rare Han characters even for a
+            # symbol that is not a normal standalone syllable (for example a
+            # lone ㄑ). Its ranked first candidate is the reliable boundary:
+            # Chinese first means auto-accept it; literal Zhuyin first means
+            # show the menu and do not let an obscure tail candidate win.
+            if self._is_literal_bopomofo(self.session.candidates[0]):
+                self.reading_open = True
+                self.candidate_page = 0
+                self.setCandidateList(
+                    self._visible_candidates(self.session.candidates)
+                )
+                self.setCandidateCursor(0)
+                self.setShowCandidates(True)
+                self._render_buffer(keep_candidates=True)
+                return
             self._accept_active_candidate(0)
             return
         self._render_event(event)
@@ -637,10 +916,16 @@ class PinnedBopomofoTextService(TextService):
         if not self.session.candidates or not 0 <= index < len(self.session.candidates):
             self._bell("沒有這個候選字")
             return
+        reading = self.session.preedit
         segment = BufferedSyllable(
-            reading=self.session.preedit,
+            reading=reading,
             candidates=list(self.session.candidates),
             selected=index,
+            # A stored single-character preference remains candidate zero for
+            # isolated input, but must not become a permanent context lock.
+            # Otherwise an old 仙/不 preference blocks the reliable phrase
+            # correction 你先開始下一步吧. A choice made explicitly in this
+            # composition still arrives with advance_focus=True and is locked.
             locked=advance_focus,
         )
         insertion = (
@@ -664,9 +949,10 @@ class PinnedBopomofoTextService(TextService):
         if len(self.segments) < 2:
             return
         readings = [segment.reading for segment in self.segments]
-        phrase = self.session.best_phrase(readings)
-        if phrase and len(phrase) <= len(self.segments):
-            self._apply_ranked_phrase(len(phrase), phrase)
+        whole_options = self._ranked_phrase_options(0, len(self.segments))
+        whole_default = whole_options[0] if whole_options else ""
+        if whole_default:
+            self._apply_ranked_phrase(len(self.segments), whole_default)
 
         personal_length, personal_phrase = self.phrase_store.best_suffix(
             readings
@@ -680,8 +966,9 @@ class PinnedBopomofoTextService(TextService):
         frequent_match: tuple[int, str] | None = None
         for width in range(max_width, 1, -1):
             suffix = self.segments[-width:]
-            frequent = self.session.frequent_phrase_candidates(
-                [segment.candidates for segment in suffix]
+            frequent = self.session.validated_frequent_phrase_candidates(
+                [segment.reading for segment in suffix],
+                [segment.candidates for segment in suffix],
             )
             if frequent:
                 frequent_match = (width, frequent[0])
@@ -691,8 +978,8 @@ class PinnedBopomofoTextService(TextService):
         # current span even when libchewing does not expose that word through
         # its alternate-candidate API (對話框 is one such real case).
         engine_match = (
-            (len(phrase), phrase)
-            if phrase and len(phrase) == len(self.segments)
+            (len(self.segments), whole_default)
+            if whole_default
             else None
         )
         lexical_match = frequent_match
@@ -706,9 +993,37 @@ class PinnedBopomofoTextService(TextService):
         # Explicit user selection is the strongest layer, even when it covers
         # a shorter suffix than a bundled phrase.
         if personal_length:
-            self._apply_ranked_phrase(personal_length, personal_phrase)
+            self._apply_ranked_phrase(personal_length, personal_phrase, lock=True)
+        self._apply_live_phonetic_ranking()
 
-    def _apply_ranked_phrase(self, width: int, phrase: str) -> None:
+    def _apply_live_phonetic_ranking(self) -> None:
+        """Re-rank every unlocked word from exact readings while composing."""
+        if len(self.segments) < 2:
+            return
+        readings = [segment.reading for segment in self.segments]
+        text = "".join(segment.text for segment in self.segments)
+        protected = [segment.locked for segment in self.segments]
+        corrected, _ = self.phonetic_corrector.correct(
+            readings,
+            text,
+            protected,
+            self.session.candidates_for_reading,
+            self.session.frequent_phrase_candidates,
+            known_phrase_lookup=self.session.dictionary_phrase_candidates,
+            replacement_phrase_lookup=self.session.phrase_candidates,
+            allow_fuzzy=False,
+        )
+        for segment, character in zip(self.segments, corrected):
+            if segment.locked or segment.text == character:
+                continue
+            segment.candidates = list(
+                dict.fromkeys([character] + segment.candidates)
+            )[: self.session.max_candidates]
+            segment.selected = 0
+
+    def _apply_ranked_phrase(
+        self, width: int, phrase: str, lock: bool = False
+    ) -> None:
         """Move one phrase to the front without replacing locked segments."""
         if width < 1 or len(phrase) != width or width > len(self.segments):
             return
@@ -719,6 +1034,8 @@ class PinnedBopomofoTextService(TextService):
                 dict.fromkeys([suggested] + segment.candidates)
             )[: self.session.max_candidates]
             segment.selected = 0
+            if lock:
+                segment.locked = True
 
     def _render_event(self, event: Event) -> None:
         self._render_buffer()
@@ -737,12 +1054,13 @@ class PinnedBopomofoTextService(TextService):
 
         if keep_candidates and self.showCandidates:
             candidates, _ = self._candidate_target()
-            if candidates and 0 <= self.candidateCursor < len(candidates):
-                preview = candidates[self.candidateCursor]
+            candidate_index = self._absolute_candidate_index(self.candidateCursor)
+            if candidates and 0 <= candidate_index < len(candidates):
+                preview = candidates[candidate_index]
                 if self.reading_open and self.session.candidates:
                     active_text = preview
                 elif self.candidate_choices:
-                    choice = self.candidate_choices[self.candidateCursor]
+                    choice = self.candidate_choices[candidate_index]
                     segment_texts[choice.start : choice.end] = list(choice.text)
                 else:
                     target_index = self._candidate_segment_index()
@@ -771,13 +1089,17 @@ class PinnedBopomofoTextService(TextService):
             # flag as closed even though Python still thinks it is open.
             self.setShowCandidates(True)
         else:
-            self.candidate_expanded = False
+            self.candidate_page = 0
             self.candidate_choices = []
             self.setCandidateList([])
             self.setShowCandidates(False)
             self.setCandidateCursor(0)
 
     def _commit_buffer(self, suffix: str = "") -> None:
+        # Space, Enter, punctuation, Shift, deactivation, and direct English
+        # insertion all commit through here. Re-apply the shared default so a
+        # correct candidate cannot remain hidden behind Down at send time.
+        self._apply_phrase_ranking()
         text = "".join(segment.text for segment in self.segments)
         if not text:
             self._bell("沒有可以送出的文字")
@@ -795,7 +1117,7 @@ class PinnedBopomofoTextService(TextService):
         self.focus_index = None
         self.replacement_index = None
         self.reading_open = False
-        self.candidate_expanded = False
+        self.candidate_page = 0
         self.candidate_choices = []
         self.setCandidateList([])
         self.setShowCandidates(False)

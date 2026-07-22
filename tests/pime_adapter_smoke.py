@@ -20,6 +20,8 @@ sys.path.insert(0, str(PROJECT_ROOT / "dist" / "PIME-overlay" / "python" / "inpu
 
 from pinned_bopomofo.pinned_bopomofo_ime import PinnedBopomofoTextService
 from pinned_bopomofo.bopomofo_core.keymap import keys_for_reading
+from pinned_bopomofo.bopomofo_core.state import INITIALS, MEDIALS, RIMES
+from pime_all_readings_audit import audit_all_readings
 
 
 class DummyClient:
@@ -67,6 +69,13 @@ def special_key(service, key_code: int, sequence: int) -> dict:
     assert reply["success"]
     assert reply["return"] is True
     return reply
+
+
+def candidate_selection_key(service, index: int, sequence: int) -> dict:
+    if not 0 <= index <= 9:
+        raise AssertionError(f"candidate index outside current page: {index}")
+    key_code = 0x30 if index == 9 else 0x31 + index
+    return special_key(service, key_code, sequence)
 
 
 def shifted_key(service, key_code: int, sequence: int) -> dict:
@@ -127,10 +136,40 @@ def numpad_decimal_key(service, sequence: int) -> dict:
     return reply
 
 
-def filter_key(service, method: str, key_code: int, sequence: int, shift=False):
+def numpad_operator_key(service, key_code: int, sequence: int) -> dict:
+    reply = service.handleRequest(
+        {
+            "method": "onKeyDown",
+            "seqNum": sequence,
+            "charCode": 0,
+            "keyCode": key_code,
+            "repeatCount": 1,
+            "scanCode": 0,
+            "isExtended": key_code == 0x6F,
+            "keyStates": [0] * 256,
+        }
+    )
+    assert reply["success"]
+    assert reply["return"] is True
+    return reply
+
+
+def filter_key(
+    service,
+    method: str,
+    key_code: int,
+    sequence: int,
+    shift: bool = False,
+    control: bool = False,
+    alt: bool = False,
+):
     key_states = [0] * 256
     if shift:
         key_states[0x10] = 0x80
+    if control:
+        key_states[0x11] = 0x80
+    if alt:
+        key_states[0x12] = 0x80
     if method == "filterKeyDown":
         key_states[key_code] = 0x80
     return service.handleRequest(
@@ -209,7 +248,7 @@ def type_readings(service, readings: list[str], sequence: int) -> int:
     return sequence
 
 
-def force_composition_text(service, text: str) -> None:
+def force_composition_text(service, text: str, *, locked: bool = True) -> None:
     """Put a known wrong homophone into completed segments for edit tests."""
     assert len(service.segments) == len(text)
     for segment, character in zip(service.segments, text):
@@ -217,7 +256,7 @@ def force_composition_text(service, text: str) -> None:
             dict.fromkeys([character] + segment.candidates)
         )
         segment.selected = 0
-        segment.locked = True
+        segment.locked = locked
     service.focus_index = len(service.segments) - 1
     service._render_buffer()
 
@@ -226,6 +265,17 @@ def main() -> None:
     with tempfile.TemporaryDirectory() as appdata:
         os.environ["APPDATA"] = appdata
         service = PinnedBopomofoTextService(DummyClient())
+
+        # Match Microsoft Bopomofo's vertical-first grid: 1-5 in the left
+        # column, 6-0 in the right column, and no letter selectors.
+        activation_reply = service.handleRequest(
+            {"method": "onActivate", "seqNum": 0, "isKeyboardOpen": False}
+        )
+        assert "openKeyboard" not in activation_reply
+        assert not service.keyboardOpen
+        assert activation_reply["setSelKeys"] == "1234567890"
+        assert activation_reply["customizeUI"]["candPerRow"] == 2
+        assert activation_reply["customizeUI"]["candFontSize"] == 16
 
         # ㄋㄧˇ -> 你 remains inside the composition instead of being sent
         # to the application immediately.
@@ -258,15 +308,20 @@ def main() -> None:
         special_key(service, 0x28, 9)  # VK_DOWN
         assert service.showCandidates
         original_reading = service.segments[0].reading
-        second_candidate = service.segments[0].candidates[1]
+        second_candidate = next(
+            candidate
+            for candidate in service.segments[0].candidates[1:]
+            if not service._is_literal_bopomofo(candidate)
+        )
         single_choice_index = next(
             index
             for index, choice in enumerate(service.candidate_choices)
             if choice.width == 1 and choice.text == second_candidate
         )
-        assert single_choice_index < 5
-        special_key(
-            service, 0x31 + single_choice_index, 10
+        for page_offset in range(single_choice_index // 10):
+            special_key(service, 0x27, 10 + page_offset)
+        candidate_selection_key(
+            service, single_choice_index % 10, 10 + single_choice_index // 10
         )  # physical number, even when charCode is absent
         assert not service.showCandidates
         assert service.segments[0].selected == 0
@@ -276,6 +331,32 @@ def main() -> None:
         assert service.session.preedit == ""
         assert service.focus_index == 0
         assert service._candidate_segment_index() == 1
+
+        # Editing the first syllable of a longer uncommitted sentence must
+        # put single-character choices before whole-sentence choices. Choosing
+        # 1 locks only that syllable and advances to the next one; it never
+        # commits or freezes all remaining text.
+        three_service = PinnedBopomofoTextService(DummyClient())
+        three_sequence = type_readings(
+            three_service, ["ㄒㄧㄝˇ", "ㄔㄥˊ", "ㄕˋ"], 900
+        )
+        for offset in range(3):
+            special_key(three_service, 0x25, three_sequence + offset)
+        assert three_service.focus_index == -1
+        special_key(three_service, 0x28, three_sequence + 3)
+        assert three_service.candidate_choices[0].width == 1
+        assert three_service.candidate_choices[0].start == 0
+        select_first_reply = candidate_selection_key(
+            three_service, 0, three_sequence + 4
+        )
+        assert "commitString" not in select_first_reply
+        assert [segment.locked for segment in three_service.segments] == [
+            True,
+            False,
+            False,
+        ]
+        assert three_service.focus_index == 0
+        assert three_service._candidate_segment_index() == 1
 
         # Backspace on a completed character deletes it directly; it must not
         # turn back into a Bopomofo reading.
@@ -313,6 +394,127 @@ def main() -> None:
         assert service.compositionString == ""
         assert service.segments == []
 
+        # High-confidence offline corrections become visible sentence
+        # candidates before Enter and never write the surrounding sentence to
+        # a store or network service.
+        autocorrect_service = PinnedBopomofoTextService(DummyClient())
+        autocorrect_sequence = type_readings(
+            autocorrect_service,
+            ["ㄨㄛˇ", "ㄧㄣˉ", "ㄍㄞˉ", "ㄅㄨˋ", "ㄏㄨㄟˋ", "ㄑㄩˋ"],
+            1100,
+        )
+        # High-confidence fuzzy correction is a visible sentence candidate,
+        # not an invisible Enter-time mutation. The exact-reading sentence is
+        # retained as candidate two so the user can explicitly override it.
+        assert autocorrect_service.compositionString == "我應該不會去"
+        special_key(autocorrect_service, 0x28, autocorrect_sequence)
+        autocorrect_sequence += 1
+        assert autocorrect_service.candidateList[:2] == [
+            "我應該不會去",
+            "我音該不會去",
+        ]
+        assert all(
+            choice.width == len(autocorrect_service.segments)
+            for choice in autocorrect_service.candidate_choices[:2]
+        )
+        special_key(autocorrect_service, 0x1B, autocorrect_sequence)
+        autocorrect_sequence += 1
+        force_composition_text(autocorrect_service, "我音該不會去", locked=False)
+        autocorrect_reply = special_key(
+            autocorrect_service, 0x0D, autocorrect_sequence
+        )
+        assert autocorrect_reply["commitString"] == "我應該不會去"
+
+        visible_override = PinnedBopomofoTextService(DummyClient())
+        override_sequence = type_readings(
+            visible_override,
+            ["ㄨㄛˇ", "ㄧㄣˉ", "ㄍㄞˉ", "ㄅㄨˋ", "ㄏㄨㄟˋ", "ㄑㄩˋ"],
+            1200,
+        )
+        special_key(visible_override, 0x28, override_sequence)
+        candidate_selection_key(visible_override, 1, override_sequence + 1)
+        assert visible_override.compositionString == "我音該不會去"
+        assert all(segment.locked for segment in visible_override.segments)
+        override_reply = special_key(visible_override, 0x0D, override_sequence + 2)
+        assert override_reply["commitString"] == "我音該不會去"
+
+        # The same decoder also handles an exact ㄧㄥ reading without needing
+        # a separate 英該 surface rule.
+        exact_reading_service = PinnedBopomofoTextService(DummyClient())
+        exact_reading_sequence = type_readings(
+            exact_reading_service, ["ㄧㄥˉ", "ㄍㄞˉ"], 1150
+        )
+        force_composition_text(exact_reading_service, "英該", locked=False)
+        exact_reading_reply = special_key(
+            exact_reading_service, 0x0D, exact_reading_sequence
+        )
+        assert exact_reading_reply["commitString"] == "應該"
+
+        # A real word using ㄧㄣ remains untouched; fuzzy ㄣ/ㄥ decoding must
+        # not turn every occurrence of 音 into 應.
+        valid_phrase_service = PinnedBopomofoTextService(DummyClient())
+        valid_phrase_sequence = type_readings(
+            valid_phrase_service, ["ㄧㄣˉ", "ㄍㄢˇ"], 1160
+        )
+        force_composition_text(valid_phrase_service, "音感", locked=False)
+        valid_phrase_reply = special_key(
+            valid_phrase_service, 0x0D, valid_phrase_sequence
+        )
+        assert valid_phrase_reply["commitString"] == "音感"
+
+        # Exact-reading language-model corrections also update the live
+        # composition instead of waiting for the candidate menu or Enter.
+        for readings, wrong, expected, start_sequence in (
+            (["ㄧㄡˉ", "ㄒㄧㄢˉ"], "優仙", "優先", 1170),
+            (["ㄅㄨˋ", "ㄏㄜˊ", "ㄌㄧˇ"], "部合理", "不合理", 1180),
+        ):
+            live_service = PinnedBopomofoTextService(DummyClient())
+            type_readings(live_service, readings, start_sequence)
+            force_composition_text(live_service, wrong, locked=False)
+            live_service._apply_phrase_ranking()
+            live_service._render_buffer()
+            assert live_service.compositionString == expected, (
+                readings,
+                wrong,
+                live_service.compositionString,
+            )
+
+        # A character explicitly chosen by the user is protected. This is the
+        # strongest priority and intentionally preserves a literal discussion
+        # of a misspelling such as 因該.
+        protected_service = PinnedBopomofoTextService(DummyClient())
+        protected_sequence = type_readings(
+            protected_service, ["ㄧㄣˉ", "ㄍㄞˉ"], 1120
+        )
+        force_composition_text(protected_service, "因該")
+        protected_service.segments[0].locked = True
+        protected_reply = special_key(
+            protected_service, 0x0D, protected_sequence
+        )
+        assert protected_reply["commitString"] == "因該"
+
+        personal_service = PinnedBopomofoTextService(DummyClient())
+        personal_service.phrase_store.learn(["ㄧㄣˉ", "ㄍㄞˉ"], "因該")
+        personal_sequence = type_readings(
+            personal_service, ["ㄧㄣˉ", "ㄍㄞˉ"], 1130
+        )
+        assert personal_service.compositionString == "因該"
+        assert all(segment.locked for segment in personal_service.segments)
+        personal_reply = special_key(
+            personal_service, 0x0D, personal_sequence
+        )
+        assert personal_reply["commitString"] == "因該"
+
+        # An explicitly selected spelling is protected for every commit path;
+        # ordinary Space therefore preserves it exactly as composed.
+        literal_service = PinnedBopomofoTextService(DummyClient())
+        literal_sequence = type_readings(
+            literal_service, ["ㄧㄣˉ", "ㄍㄞˉ"], 1140
+        )
+        force_composition_text(literal_service, "因該")
+        literal_reply = press(literal_service, " ", literal_sequence)
+        assert literal_reply["commitString"] == "因該 "
+
         # A candidate chosen with a number key is learned automatically and
         # becomes first for the same reading in a fresh service instance.
         learned_service = PinnedBopomofoTextService(DummyClient())
@@ -331,7 +533,7 @@ def main() -> None:
         assert learned_service.compositionString == ""
         assert not learned_service.provisional
         assert not learned_service.english_mode
-        assert terminated_reply["openKeyboard"] is True
+        assert "openKeyboard" not in terminated_reply
 
         # The full tsi.dat phrase index ranks common 2/3-character words while
         # the UI continues to hold independently editable character segments.
@@ -341,6 +543,10 @@ def main() -> None:
             (["ㄐㄧㄚˇ", "ㄕㄜˋ"], "假設"),
             (["ㄒㄧㄝˇ", "ㄔㄥˊ", "ㄕˋ"], "寫程式"),
             (["ㄉㄨㄟˋ", "ㄏㄨㄚˋ", "ㄎㄨㄤˉ"], "對話框"),
+            (["ㄅㄨˋ", "ㄓˉ", "ㄉㄠˋ"], "不知道"),
+            (["ㄍㄣˉ", "ㄗㄞˋ"], "跟在"),
+            (["ㄗㄞˋ", "ㄐㄧㄚˉ"], "在家"),
+            (["ㄗㄞˋ", "ㄧˉ", "ㄘˋ"], "再一次"),
         )
         sequence = 21
         for readings, expected in phrase_examples:
@@ -417,9 +623,52 @@ def main() -> None:
         zi_service = PinnedBopomofoTextService(DummyClient())
         sequence = type_readings(zi_service, ["ㄗˋ"], sequence)
         assert zi_service.compositionString == "字"
+        na_service = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(na_service, ["ㄋㄚˋ"], sequence)
+        assert na_service.compositionString == "那"
+        zuo_service = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(zuo_service, ["ㄗㄨㄛˋ"], sequence)
+        assert zuo_service.compositionString == "做"
+        shi_service = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(shi_service, ["ㄕˋ"], sequence)
+        assert shi_service.compositionString == "是"
         self_service = PinnedBopomofoTextService(DummyClient())
         sequence = type_readings(self_service, ["ㄗˋ", "ㄐㄧˇ"], sequence)
         assert self_service.compositionString == "自己"
+
+        # Text-only frequency data may locate a phrase, but it cannot prove
+        # its pronunciation. 殼 is a rare alternate character candidate for
+        # ㄑㄩㄝˋ; that must not let 貝殼 borrow the wrong second syllable.
+        wrong_shell_service = PinnedBopomofoTextService(DummyClient())
+        wrong_shell_readings = ["ㄅㄟˋ", "ㄑㄩㄝˋ"]
+        sequence = type_readings(
+            wrong_shell_service, wrong_shell_readings, sequence
+        )
+        raw_shell_matches = (
+            wrong_shell_service.session.frequent_phrase_candidates(
+                [
+                    segment.candidates
+                    for segment in wrong_shell_service.segments
+                ]
+            )
+        )
+        assert "貝殼" in raw_shell_matches
+        assert "貝殼" not in (
+            wrong_shell_service.session.validated_frequent_phrase_candidates(
+                wrong_shell_readings,
+                [
+                    segment.candidates
+                    for segment in wrong_shell_service.segments
+                ],
+            )
+        )
+        assert wrong_shell_service.compositionString != "貝殼"
+
+        shell_service = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(
+            shell_service, ["ㄅㄟˋ", "ㄎㄜˊ"], sequence
+        )
+        assert shell_service.compositionString == "貝殼"
 
         # Once a high-confidence word is resolved, later syllables cannot
         # reach backwards and alter it. The protected 優先級 spelling also
@@ -446,6 +695,30 @@ def main() -> None:
         personal_priority.phrase_store.learn(optimize_readings, "優話")
         sequence = type_readings(personal_priority, optimize_readings, sequence)
         assert personal_priority.compositionString == "優話"
+
+        # A new explicit single-character correction replaces the previous
+        # personal priority for that reading. In particular, selecting 字 after
+        # an old 自 preference must persist and win in the next service.
+        relearn_service = PinnedBopomofoTextService(DummyClient())
+        relearn_service.session.pins.pin("ㄗˋ", "自")
+        sequence = type_readings(relearn_service, ["ㄗˋ"], sequence)
+        assert relearn_service.compositionString == "自"
+        special_key(relearn_service, 0x28, sequence)  # candidate menu
+        sequence += 1
+        zi_choice = next(
+            index
+            for index, choice in enumerate(relearn_service.candidate_choices)
+            if choice.width == 1 and choice.text == "字"
+        )
+        for _ in range(zi_choice // 10):
+            special_key(relearn_service, 0x27, sequence)  # next page
+            sequence += 1
+        candidate_selection_key(relearn_service, zi_choice % 10, sequence)
+        sequence += 1
+        assert relearn_service.session.pins.phrases_for("ㄗˋ")[0] == "字"
+        relearned_service = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(relearned_service, ["ㄗˋ"], sequence)
+        assert relearned_service.compositionString == "字"
 
         program_service = PinnedBopomofoTextService(DummyClient())
         program_readings = ["ㄒㄧㄝˇ", "ㄔㄥˊ", "ㄕˋ"]
@@ -491,6 +764,42 @@ def main() -> None:
         assert punctuation_reply["commitString"] == "字典？"
         assert punctuation_service.compositionString == ""
 
+        # Every printable Shift symbol on the standard keyboard is accounted
+        # for. This protects the two easy-to-miss OEM keys as well as the
+        # existing Chinese punctuation mappings.
+        expected_shift_symbols = {
+            0x20: "ˉ",
+            0x31: "！",
+            0x32: "＠",
+            0x33: "＃",
+            0x34: "＄",
+            0x35: "％",
+            0x36: "……",
+            0x37: "＆",
+            0x38: "＊",
+            0x39: "（",
+            0x30: "）",
+            0xBA: "：",
+            0xBB: "＋",
+            0xBC: "，",
+            0xBD: "——",
+            0xBE: "。",
+            0xBF: "？",
+            0xC0: "～",
+            0xDB: "『",
+            0xDC: "｜",
+            0xDD: "』",
+        }
+        for key_code, expected in expected_shift_symbols.items():
+            symbol_service = PinnedBopomofoTextService(DummyClient())
+            symbol_reply = shifted_key(symbol_service, key_code, sequence)
+            sequence += 1
+            assert symbol_reply["commitString"] == expected, (
+                hex(key_code),
+                symbol_reply["commitString"],
+            )
+            assert not symbol_service.english_mode
+
         # Shift+quote alternates Taiwanese corner quotes.
         open_quote = shifted_key(punctuation_service, 0xDE, sequence)
         sequence += 1
@@ -509,8 +818,8 @@ def main() -> None:
             }
         )
         sequence += 1
-        assert activation_reply["openKeyboard"] is True
-        assert mode_service.keyboardOpen
+        assert "openKeyboard" not in activation_reply
+        assert not mode_service.keyboardOpen
         assert not mode_service.english_mode
         sequence, _ = tap_shift(mode_service, sequence + 1)
         assert mode_service.english_mode
@@ -524,8 +833,9 @@ def main() -> None:
         sequence, _ = tap_shift(mode_service, sequence + 2)
         assert not mode_service.english_mode
 
-        # Windows can close the keyboard compartment when focus changes.
-        # This profile reopens it and resets its field-local English toggle.
+        # Games and custom/secure controls can intentionally close the TSF
+        # keyboard compartment. Respect that state instead of repeatedly
+        # reopening it and racing the host application.
         mode_service.english_mode = True
         status_reply = mode_service.handleRequest(
             {
@@ -535,9 +845,96 @@ def main() -> None:
             }
         )
         sequence += 1
-        assert status_reply["openKeyboard"] is True
+        assert "openKeyboard" not in status_reply
+        assert not mode_service.keyboardOpen
+        assert mode_service.english_mode
+
+        # Reopening the context resets the internal Shift toggle to Chinese,
+        # but still does not write back to the TSF compartment.
+        opened_reply = mode_service.handleRequest(
+            {
+                "method": "onKeyboardStatusChanged",
+                "seqNum": sequence,
+                "opened": True,
+            }
+        )
+        sequence += 1
+        assert "openKeyboard" not in opened_reply
         assert mode_service.keyboardOpen
         assert not mode_service.english_mode
+
+        # Forced composition termination also stays host-controlled.
+        mode_service.english_mode = True
+        terminated_reply = mode_service.handleRequest(
+            {
+                "method": "onCompositionTerminated",
+                "seqNum": sequence,
+                "forced": True,
+            }
+        )
+        sequence += 1
+        assert "openKeyboard" not in terminated_reply
+        assert not mode_service.english_mode
+
+        # Shift+Tab, Shift+F1-F12, Ctrl+Shift and Alt+Shift belong to the
+        # application/Windows. The IME must not consume them.
+        passthrough_service = PinnedBopomofoTextService(DummyClient())
+        assert filter_key(
+            passthrough_service,
+            "filterKeyDown",
+            0x09,
+            sequence,
+            shift=True,
+        )["return"] is False
+        sequence += 1
+        for key_code in range(0x70, 0x7C):
+            assert filter_key(
+                passthrough_service,
+                "filterKeyDown",
+                key_code,
+                sequence,
+                shift=True,
+            )["return"] is False
+            sequence += 1
+        for key_code in (0x08, 0x0D, 0x1B, 0x21, 0x22, 0x23, 0x24, 0x2D, 0x2E):
+            assert filter_key(
+                passthrough_service,
+                "filterKeyDown",
+                key_code,
+                sequence,
+                shift=True,
+            )["return"] is False
+            sequence += 1
+        assert filter_key(
+            passthrough_service,
+            "filterKeyDown",
+            ord("A"),
+            sequence,
+            shift=True,
+            control=True,
+        )["return"] is False
+        sequence += 1
+        assert filter_key(
+            passthrough_service,
+            "filterKeyDown",
+            0x10,
+            sequence,
+            shift=True,
+            alt=True,
+        )["return"] is False
+        sequence += 1
+
+        # Every Shift+A-Z combination emits its corresponding uppercase ASCII
+        # letter while leaving persistent Chinese mode unchanged.
+        for character in "abcdefghijklmnopqrstuvwxyz":
+            letter_service = PinnedBopomofoTextService(DummyClient())
+            sequence, letter_reply = hold_shift_letter(
+                letter_service,
+                character,
+                sequence,
+            )
+            assert letter_reply["commitString"] == character.upper()
+            assert not letter_service.english_mode
 
         # CORE CONTRACT: holding Shift while pressing A-Z emits a temporary
         # uppercase English letter and stays in Chinese mode.  This behavior
@@ -624,6 +1021,23 @@ def main() -> None:
         assert decimal_reply["commitString"] == "字."
         assert not decimal_composition.showCandidates
 
+        # Every visible numpad operator is literal text, never a DaQian
+        # Bopomofo key. Check physical key codes with charCode absent.
+        for key_code, expected in (
+            (0x6F, "/"),  # VK_DIVIDE
+            (0x6A, "*"),  # VK_MULTIPLY
+            (0x6D, "-"),  # VK_SUBTRACT
+            (0x6B, "+"),  # VK_ADD
+        ):
+            operator_service = PinnedBopomofoTextService(DummyClient())
+            press(operator_service, "a", sequence)  # incomplete ㄇ
+            operator_reply = numpad_operator_key(
+                operator_service, key_code, sequence + 1
+            )
+            sequence += 2
+            assert operator_reply["commitString"] == expected
+            assert operator_service.session.preedit == ""
+
         insertion_direct = PinnedBopomofoTextService(DummyClient())
         sequence = type_readings(
             insertion_direct, ["ㄨㄣˊ", "ㄗˋ"], sequence
@@ -634,6 +1048,278 @@ def main() -> None:
             insertion_direct, "d", sequence + 2
         )
         assert direct_reply["commitString"] == "文D"
+
+        # As in Microsoft Bopomofo, a complete reading exposes the literal
+        # Zhuyin spelling near the front without replacing normal Chinese.
+        for reading, expected_literal in (
+            ("ㄢˉ", "ㄢ"),
+            ("ㄢˊ", "ㄢˊ"),
+            ("ㄢˇ", "ㄢˇ"),
+            ("ㄢˋ", "ㄢˋ"),
+            ("ㄢ˙", "ㄢ˙"),
+        ):
+            tone_service = PinnedBopomofoTextService(DummyClient())
+            sequence = type_readings(tone_service, [reading], sequence)
+            if not tone_service.showCandidates:
+                special_key(tone_service, 0x28, sequence)
+                sequence += 1
+            available_literals = (
+                [choice.text for choice in tone_service.candidate_choices]
+                if tone_service.candidate_choices
+                else list(tone_service.session.candidates)
+            )
+            tone_choice = next(
+                index
+                for index, candidate in enumerate(available_literals)
+                if candidate == expected_literal
+            )
+            assert tone_choice < 5
+            literal_reply = candidate_selection_key(
+                tone_service, tone_choice, sequence
+            )
+            sequence += 1
+            assert literal_reply.get("commitString") == expected_literal, (
+                reading,
+                expected_literal,
+                literal_reply,
+            )
+            assert tone_service.compositionString == ""
+
+        # Space supplies first tone and the dictionary decides whether a lone
+        # symbol can form Chinese. ㄉ cannot, while ㄜ and the syllabic initial
+        # ㄙ can; raw Zhuyin remains available as an alternate.
+        initial_literal = PinnedBopomofoTextService(DummyClient())
+        press(initial_literal, "2", sequence)  # ㄉ
+        initial_menu = press(initial_literal, " ", sequence + 1)
+        assert initial_menu["candidateList"] == ["ㄉ"], initial_menu
+        initial_reply = candidate_selection_key(initial_literal, 0, sequence + 2)
+        assert initial_reply["commitString"] == "ㄉ"
+
+        rime_literal = PinnedBopomofoTextService(DummyClient())
+        press(rime_literal, "k", sequence + 3)  # ㄜ
+        press(rime_literal, " ", sequence + 4)
+        assert rime_literal.segments
+        assert rime_literal.compositionString != "ㄜ"
+        special_key(rime_literal, 0x28, sequence + 5)
+        assert "ㄜ" in [choice.text for choice in rime_literal.candidate_choices[:4]]
+
+        syllabic_initial = PinnedBopomofoTextService(DummyClient())
+        syllabic_candidates = syllabic_initial.session.provider.candidates("ㄙˉ")
+        press(syllabic_initial, keys_for_reading("ㄙ"), sequence + 6)
+        press(syllabic_initial, " ", sequence + 7)
+        assert syllabic_initial.compositionString == syllabic_candidates[0]
+        assert not syllabic_initial.showCandidates
+
+        # The reported real-world sequence must flow without opening a raw
+        # Zhuyin menu: ㄧˋ + ㄙ + Space => 意思. Candidate zero and the text
+        # actually inserted into the composition must always agree.
+        meaning_service = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(meaning_service, ["ㄧˋ"], sequence + 8)
+        press(meaning_service, keys_for_reading("ㄙ"), sequence)
+        press(meaning_service, " ", sequence + 1)
+        assert meaning_service.compositionString == "意思"
+        assert not meaning_service.showCandidates
+        assert all(
+            segment.text == segment.candidates[0]
+            for segment in meaning_service.segments
+        )
+
+        # Stored single-character preferences rank isolated input but cannot
+        # freeze a bad character inside strong sentence context. This mirrors
+        # a profile contaminated by older builds that learned 仙 and 不.
+        contextual_readings = [
+            "ㄋㄧˇ",
+            "ㄒㄧㄢˉ",
+            "ㄎㄞˉ",
+            "ㄕˇ",
+            "ㄒㄧㄚˋ",
+            "ㄧˉ",
+            "ㄅㄨˋ",
+            "ㄅㄚ˙",
+        ]
+        contextual_service = PinnedBopomofoTextService(DummyClient())
+        contextual_service.session.pins.pin("ㄒㄧㄢˉ", "仙")
+        contextual_service.session.pins.pin("ㄅㄨˋ", "不")
+        sequence = type_readings(
+            contextual_service, contextual_readings, sequence + 2
+        )
+        assert contextual_service.compositionString == "你先開始下一步吧"
+        assert not any(segment.locked for segment in contextual_service.segments)
+
+        # The candidate editor may keep one whole-sentence correction, but it
+        # must not expose unverified intermediate engine guesses such as
+        # 你先開始夏衣 or 你掀開 ahead of useful words and characters.
+        force_composition_text(
+            contextual_service, "你仙開始下一不吧", locked=False
+        )
+        contextual_service.focus_index = -1
+        choices = contextual_service._build_candidate_choices()
+        choice_texts = [choice.text for choice in choices]
+        assert choices[0].width == 1, choices
+        assert choices[0].start == 0, choices
+        assert "你先開始下一步吧" in choice_texts[:10], choice_texts
+        assert "你先開始夏衣" not in choice_texts
+        assert "你掀開" not in choice_texts
+        assert "你先" in choice_texts[:10], choice_texts
+
+        # The actual Down-key path first applies that shared default. The
+        # correct sentence must already be visible in the editable buffer,
+        # rather than existing only as candidate number one.
+        special_key(contextual_service, 0x28, sequence)
+        sequence += 1
+        assert contextual_service.compositionString == "你先開始下一步吧"
+        assert contextual_service.candidate_choices[0].width == 1
+        assert "你先開始下一步吧" in contextual_service.candidateList
+        assert "你先開始夏衣" not in contextual_service.candidateList
+        assert "你掀開" not in contextual_service.candidateList
+
+        # Every commit path synchronizes the same default even if an unlocked
+        # stale buffer somehow survived from an older build or edit action.
+        enter_default = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(enter_default, contextual_readings, sequence)
+        force_composition_text(enter_default, "你仙開始下一不吧", locked=False)
+        enter_reply = special_key(enter_default, 0x0D, sequence)
+        sequence += 1
+        assert enter_reply["commitString"] == "你先開始下一步吧"
+
+        space_default = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(space_default, contextual_readings, sequence)
+        force_composition_text(space_default, "你仙開始下一不吧", locked=False)
+        space_reply = press(space_default, " ", sequence)
+        sequence += 1
+        assert space_reply["commitString"] == "你先開始下一步吧 "
+
+        # Opening the editor at the end preserves one whole-sentence choice
+        # for explicit confirmation, but must not waste the remaining slots
+        # on no-op copies of progressively shorter suffix spans.
+        no_op_service = PinnedBopomofoTextService(DummyClient())
+        no_op_readings = ["ㄨㄛˇ", "ㄧㄥˉ", "ㄍㄞˉ", "ㄅㄨˋ", "ㄏㄨㄟˋ", "ㄑㄩˋ"]
+        sequence = type_readings(no_op_service, no_op_readings, sequence)
+        special_key(no_op_service, 0x28, sequence)
+        whole_no_ops = []
+        for choice in no_op_service.candidate_choices:
+            if choice.width == 1:
+                continue
+            occupied = "".join(
+                segment.text for segment in no_op_service.segments[choice.start : choice.end]
+            )
+            if choice.text == occupied:
+                whole_no_ops.append(choice)
+        assert len(whole_no_ops) == 1, whole_no_ops
+        assert whole_no_ops[0].start == 0
+        assert whole_no_ops[0].end == len(no_op_service.segments)
+        assert no_op_service.candidate_choices[0] == whole_no_ops[0]
+
+        # Global character frequency must not override the dictionary's
+        # reading-aware default: 員 is common overall but normally pronounced
+        # ㄩㄢˊ, so ㄩㄣˋ must remain 運 rather than being promoted to 員.
+        yun_service = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(yun_service, ["ㄩㄣˋ"], sequence + 1)
+        assert yun_service.compositionString == "運"
+        assert yun_service.segments[0].candidates[0] == "運"
+        assert "員" in yun_service.segments[0].candidates
+
+        # Standalone tones still commit directly when no composition exists.
+        standalone_tone = PinnedBopomofoTextService(DummyClient())
+        tone_reply = press(standalone_tone, "3", sequence + 1)
+        assert tone_reply["commitString"] == "ˇ"
+        sequence += 2
+
+        # Inside an existing composition, tones are protected literal
+        # segments. They must not have the Enter-like effect of committing all
+        # previously editable text.
+        buffered_tone = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(
+            buffered_tone, ["ㄋㄧˇ", "ㄏㄠˇ"], sequence
+        )
+        fourth_reply = press(buffered_tone, "4", sequence)
+        sequence += 1
+        assert not fourth_reply.get("commitString")
+        assert buffered_tone.compositionString == "你好ˋ"
+        third_reply = press(buffered_tone, "3", sequence)
+        sequence += 1
+        assert not third_reply.get("commitString")
+        assert buffered_tone.compositionString == "你好ˋˇ"
+        assert all(segment.locked for segment in buffered_tone.segments[-2:])
+        buffered_tone_commit = special_key(buffered_tone, 0x0D, sequence)
+        sequence += 1
+        assert buffered_tone_commit["commitString"] == "你好ˋˇ"
+
+        # Choosing a raw Zhuyin candidate inside a sentence follows the same
+        # non-committing path; a later tone stays in that composition too.
+        buffered_literal = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(
+            buffered_literal, ["ㄋㄧˇ", "ㄢˊ"], sequence
+        )
+        special_key(buffered_literal, 0x28, sequence)
+        sequence += 1
+        literal_index = next(
+            index
+            for index, choice in enumerate(buffered_literal.candidate_choices[:10])
+            if choice.text == "ㄢˊ"
+        )
+        literal_reply = candidate_selection_key(
+            buffered_literal, literal_index, sequence
+        )
+        sequence += 1
+        assert not literal_reply.get("commitString")
+        assert buffered_literal.compositionString == "你ㄢˊ"
+        trailing_tone = press(buffered_literal, "4", sequence)
+        sequence += 1
+        assert not trailing_tone.get("commitString")
+        assert buffered_literal.compositionString == "你ㄢˊˋ"
+
+        # Apply the dictionary-driven rule to every initial, medial, and rime,
+        # not only examples reported by the user. Valid standalone forms must
+        # select candidate zero and retain raw Zhuyin on page one; invalid
+        # forms fall back to the literal safely.
+        standalone_defaults = {}
+        for literal in sorted(INITIALS | MEDIALS | RIMES):
+            literal_service = PinnedBopomofoTextService(DummyClient())
+            key = keys_for_reading(literal)
+            assert len(key) == 1, (literal, key)
+            candidates = literal_service.session.provider.candidates(literal + "ˉ")
+            chinese = [
+                candidate
+                for candidate in candidates
+                if len(candidate) == 1 and not literal_service._is_literal_bopomofo(candidate)
+            ]
+            chinese_first = bool(candidates) and not literal_service._is_literal_bopomofo(
+                candidates[0]
+            )
+            press(literal_service, key, sequence)
+            reply = press(literal_service, " ", sequence + 1)
+            if chinese_first:
+                assert literal_service.segments, (literal, reply)
+                assert literal_service.compositionString == candidates[0], (
+                    literal,
+                    candidates,
+                    literal_service.compositionString,
+                )
+                assert literal_service.segments[0].text == (
+                    literal_service.segments[0].candidates[0]
+                )
+                standalone_defaults[literal] = chinese
+                special_key(literal_service, 0x28, sequence + 2)
+                choices = [choice.text for choice in literal_service.candidate_choices]
+                assert literal in choices[:4], (literal, choices)
+            else:
+                assert reply["candidateList"][0] == literal, (literal, reply)
+            sequence += 3
+        assert standalone_defaults["ㄧ"][0] == "一"
+        assert "阿" in standalone_defaults["ㄚ"]
+
+        # Literal Zhuyin also remains on page one when editing a whole
+        # uncommitted sentence containing phrase candidates.
+        sentence_literal = PinnedBopomofoTextService(DummyClient())
+        sequence = type_readings(
+            sentence_literal, ["ㄉㄨㄟˋ", "ㄏㄨㄚˋ", "ㄎㄨㄤˉ"], sequence
+        )
+        special_key(sentence_literal, 0x28, sequence)
+        sequence += 1
+        assert "ㄎㄨㄤ" in sentence_literal.candidateList, (
+            sentence_literal.candidateList
+        )
 
         # Shift also switches when an unfinished Bopomofo reading is present;
         # the partial reading is cancelled instead of blocking mode changes.
@@ -659,30 +1345,65 @@ def main() -> None:
         assert toggle_reply["compositionString"] == ""
         assert toggle_ordering_service.english_mode
 
-        # The candidate menu starts compact.  Moving down past candidate five
-        # expands the practical (top-20) list instead of wrapping around.
+        # The first page contains ten candidates in two vertical-first columns.
+        # Right opens the next page, while Down walks 1-5 then 6-0 and flips.
         expanded_service = PinnedBopomofoTextService(DummyClient())
         press(expanded_service, "g", sequence)  # ㄕ
         press(expanded_service, "4", sequence + 1)  # ˋ
-        assert len(expanded_service.segments[0].candidates) > 5
+        assert len(expanded_service.segments[0].candidates) > 10
         open_reply = special_key(
             expanded_service, 0x28, sequence + 2
-        )  # open compact list
+        )  # open first page
         assert open_reply["showCandidates"] is True
-        assert len(expanded_service.candidateList) == 5
-        for offset in range(3, 7):
-            navigation_reply = special_key(
-                expanded_service, 0x28, sequence + offset
-            )
-            assert navigation_reply["showCandidates"] is True
-        assert expanded_service.candidateCursor == 4
-        expansion_reply = special_key(
-            expanded_service, 0x28, sequence + 7
+        assert len(expanded_service.candidateList) == 10
+        first_page = list(expanded_service.candidateList)
+        next_page_reply = special_key(
+            expanded_service, 0x27, sequence + 3
         )
-        assert expansion_reply["showCandidates"] is True
-        assert expanded_service.candidate_expanded
-        assert len(expanded_service.candidateList) > 5
-        assert expanded_service.candidateCursor == 5
+        assert next_page_reply["showCandidates"] is True
+        assert expanded_service.candidate_page == 1
+        assert expanded_service.candidateList
+        assert expanded_service.candidateList != first_page
+        assert expanded_service.candidateCursor == 0
+        special_key(expanded_service, 0x25, sequence + 4)  # Left = prior page
+        assert expanded_service.candidate_page == 0
+
+        down_page_service = PinnedBopomofoTextService(DummyClient())
+        press(down_page_service, "g", sequence + 5)
+        press(down_page_service, "4", sequence + 6)
+        special_key(down_page_service, 0x28, sequence + 7)
+        for offset in range(10):
+            special_key(down_page_service, 0x28, sequence + 8 + offset)
+        assert down_page_service.candidate_page == 1
+        assert down_page_service.candidateCursor == 0
+
+        # Key 5 chooses the bottom of the left column and key 6 chooses the top
+        # of the right column. Letters are not candidate selectors.
+        fifth_service = PinnedBopomofoTextService(DummyClient())
+        press(fifth_service, "g", sequence + 13)
+        press(fifth_service, "4", sequence + 14)
+        special_key(fifth_service, 0x28, sequence + 15)
+        fifth_choice = fifth_service.candidate_choices[4]
+        candidate_selection_key(fifth_service, 4, sequence + 16)
+        assert fifth_service.compositionString == fifth_choice.text
+
+        sixth_service = PinnedBopomofoTextService(DummyClient())
+        press(sixth_service, "g", sequence + 17)
+        press(sixth_service, "4", sequence + 18)
+        special_key(sixth_service, 0x28, sequence + 19)
+        sixth_choice = sixth_service.candidate_choices[5]
+        candidate_selection_key(sixth_service, 5, sequence + 20)
+        assert sixth_service.compositionString == sixth_choice.text
+        sequence += 21
+
+        # The full reading space is part of every PIME regression run. This
+        # prevents a future global-frequency change from reintroducing the
+        # same class of polyphonic error one reported reading at a time.
+        reading_audit = audit_all_readings()
+        assert reading_audit["dictionary_readings"] >= 1_400
+        assert reading_audit["distinct_characters_audited"] >= 13_000
+        assert reading_audit["old_global_frequency_promotions_blocked"] >= 400
+        assert reading_audit["errors"] == [], reading_audit["errors"]
 
         # Invalid phonetics make only the configured gentle sound; the old
         # yellow showMessage tooltip must not be present in the PIME reply.

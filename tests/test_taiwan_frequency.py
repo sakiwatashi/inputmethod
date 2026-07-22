@@ -7,6 +7,11 @@ from bopomofo_core.taiwan_frequency import TaiwanFrequency
 
 
 class TaiwanFrequencyTests(unittest.TestCase):
+    def test_official_phrase_membership(self) -> None:
+        frequency = TaiwanFrequency()
+        self.assertTrue(frequency.contains_phrase("音感"))
+        self.assertFalse(frequency.contains_phrase("音該"))
+
     def test_bundled_official_index_is_present(self) -> None:
         frequency = TaiwanFrequency()
         self.assertGreaterEqual(frequency.character_count, 4_000)
@@ -37,6 +42,15 @@ class TaiwanFrequencyTests(unittest.TestCase):
                 ["字", "自", "甲", "乙"],
                 frequency.rank_characters(["自", "甲", "字", "乙"]),
             )
+
+    def test_reading_dictionary_default_can_be_preserved(self) -> None:
+        frequency = TaiwanFrequency()
+        self.assertEqual(
+            ["運", "員", "均"],
+            frequency.rank_characters(
+                ["運", "均", "員"], preserve_first=True
+            ),
+        )
 
     def test_missing_index_is_optional(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

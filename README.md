@@ -1,3 +1,10 @@
+> [!IMPORTANT]
+> **本專案已搬遷至 https://github.com/sakiwatashi/keyinput123**
+>
+> 此處保留的是舊版,不再更新。新位置包含行程外候選視窗(解決遊戲反作弊
+> 強制卸載未簽章 DLL 導致遊戲崩潰的問題)、對齊微軟注音的標點鍵位,以及
+> 滑鼠選字。請至新位置取得最新版本與安裝檔。
+
 # 智慧優先注音
 
 [![Windows checks](https://github.com/sakiwatashi/inputmethod/actions/workflows/windows.yml/badge.svg)](https://github.com/sakiwatashi/inputmethod/actions/workflows/windows.yml)
